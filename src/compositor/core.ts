@@ -3,6 +3,7 @@
  * 状态：素材表、舞台缓存、上次层表、已呈现区域。
  */
 import type { Layer, Rect } from '../model/types';
+import type { IsolationStroke, RegionSeed, RegionSolution } from '../model/region';
 import {
   blitStageRect,
   compositeFull,
@@ -16,6 +17,7 @@ import {
 } from '../engine/composite';
 import { diffLayers } from '../engine/diff';
 import { cropBytes, decodePng, encodePng } from '../engine/png';
+import { blockedPixelsOf, solveRegion } from '../engine/region';
 import { referenceComposite, runPixelCheck } from '../engine/verify';
 
 export interface SourceEntry {
@@ -181,6 +183,44 @@ export class ComposeCore {
     const miss = this.missing(layers);
     if (miss.length || !this.stage) throw new MissingSourcesError(miss);
     return runPixelCheck(width, height, this.layerPixels(layers), this.stage.bytes);
+  }
+
+  /**
+   * 区域稿分区求解：只读分析图素材的原始 RGBA（不读舞台合成色）。
+   * 求解结果是纯派生数据；结构签名变化（种子/笔迹/源像素）后由调用方丢弃旧结果。
+   */
+  solveRegion(params: {
+    draftId: string;
+    srcId: string;
+    width: number;
+    height: number;
+    seeds: RegionSeed[];
+    strokes: IsolationStroke[];
+    mode: 'multi' | 'fields';
+    structureSig: string;
+  }): RegionSolution {
+    const src = this.sources.get(params.srcId);
+    if (!src) throw new MissingSourcesError([params.srcId]);
+    if (src.width !== params.width || src.height !== params.height) {
+      throw new Error(
+        `区域稿分析图尺寸不符：素材 ${src.width}x${src.height}，稿 ${params.width}x${params.height}`,
+      );
+    }
+    const blocked = blockedPixelsOf({
+      strokes: params.strokes,
+      width: params.width,
+      height: params.height,
+    });
+    return solveRegion({
+      data: src.data,
+      width: params.width,
+      height: params.height,
+      seeds: params.seeds,
+      blocked,
+      mode: params.mode,
+      draftId: params.draftId,
+      structureSig: params.structureSig,
+    });
   }
 
   exportImage(

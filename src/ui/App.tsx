@@ -6,6 +6,7 @@ import { LayerPanel } from './LayerPanel';
 import { Inspector, CropPanel } from './Inspector';
 import { PixelViewer } from './PixelViewer';
 import { ExportPanel } from './ExportPanel';
+import { RegionPanel } from './RegionPanel';
 
 interface AppProps {
   studio: UseStudio;
@@ -89,6 +90,52 @@ export function App({ studio, zoom, setZoom }: AppProps) {
       export: () => studio.exportCurrent(),
       pixel: (x: number, y: number) => studio.pixelAt(x, y),
       ready: () => studio.ready,
+      region: {
+        mode: () => studio.regionMode,
+        setMode: (m: 'multi' | 'fields') => studio.setRegionMode(m),
+        active: () => studio.activeRegion,
+        create: (sourceLayerId: string) => studio.createRegionDraft(sourceLayerId),
+        remove: (id: string) => studio.removeRegionDraft(id),
+        select: (id: string | null) => studio.selectRegionDraft(id),
+        addSeed: (x: number, y: number, transparent: boolean) => studio.regionAddSeed(x, y, transparent),
+        moveSeed: (seedId: number, x: number, y: number) => studio.regionMoveSeed(seedId, x, y),
+        deleteSeed: (seedId: number) => studio.regionDeleteSeed(seedId),
+        setSeedColor: (seedId: number, patch: unknown) =>
+          studio.regionSetSeedColor(seedId, patch as Parameters<UseStudio['regionSetSeedColor']>[1]),
+        addStroke: (points: unknown) => studio.regionAddStroke(points as Parameters<UseStudio['regionAddStroke']>[0]),
+        deleteStroke: (strokeId: string) => studio.regionDeleteStroke(strokeId),
+        clearStrokes: () => studio.regionClearStrokes(),
+        setIntensity: (v: number) => studio.regionSetIntensity(v),
+        setVisible: (v: boolean) => studio.regionSetVisible(v),
+        confirm: () => studio.regionConfirm(),
+        solution: (id?: string) => {
+          const draftId = id ?? studio.activeRegion?.id;
+          if (!draftId) return null;
+          const sol = studio.regionSolution(draftId);
+          if (!sol) return null;
+          return {
+            labels: Array.from(sol.labels),
+            distances: Array.from(sol.distances),
+            stats: sol.stats,
+            structureSig: sol.structureSig,
+          };
+        },
+        stats: (id?: string) => {
+          const draftId = id ?? studio.activeRegion?.id;
+          return draftId ? studio.regionStats(draftId) : null;
+        },
+        blocked: (id?: string) => {
+          const draftId = id ?? studio.activeRegion?.id;
+          return draftId ? Array.from(studio.regionBlocked(draftId)) : [];
+        },
+        labelAt: (x: number, y: number) =>
+          studio.activeRegion ? studio.regionLabelAt(studio.activeRegion.id, x, y) : -1,
+        distanceAt: (x: number, y: number) =>
+          studio.activeRegion ? studio.regionDistanceAt(studio.activeRegion.id, x, y) : -1,
+        crossCheck: () => studio.regionCrossCheck(),
+        busy: () => studio.regionBusy,
+        dropped: () => studio.regionDropped,
+      },
       waitReady: () =>
         new Promise<void>((resolve) => {
           if (studio.ready) {
@@ -137,6 +184,7 @@ export function App({ studio, zoom, setZoom }: AppProps) {
           </div>
           <aside className="col side-col">
             <LayerPanel studio={studio} />
+            <RegionPanel studio={studio} />
             <Inspector studio={studio} />
             <ExportPanel studio={studio} />
           </aside>

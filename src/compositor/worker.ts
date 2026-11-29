@@ -61,6 +61,52 @@ self.onmessage = (ev: MessageEvent<WorkerRequest>) => {
         post({ type: 'check', reqId: req.reqId, epoch: req.epoch, revision: req.revision, result: r });
         break;
       }
+      case 'region-solve': {
+        try {
+          const r = core.solveRegion({
+            draftId: req.draftId,
+            srcId: req.srcId,
+            width: req.width,
+            height: req.height,
+            seeds: req.seeds,
+            strokes: req.strokes,
+            mode: req.mode,
+            structureSig: req.structureSig,
+          });
+          const labelsBuf = r.labels.buffer.slice(0) as ArrayBuffer;
+          const distBuf = r.distances.buffer.slice(0) as ArrayBuffer;
+          post(
+            {
+              type: 'region-solve',
+              reqId: req.reqId,
+              epoch: req.epoch,
+              revision: req.revision,
+              result: {
+                ok: true,
+                draftId: r.draftId,
+                labels: labelsBuf,
+                distances: distBuf,
+                stats: r.stats,
+                structureSig: r.structureSig,
+              },
+            },
+            [labelsBuf, distBuf],
+          );
+        } catch (err) {
+          post({
+            type: 'region-solve',
+            reqId: req.reqId,
+            epoch: req.epoch,
+            revision: req.revision,
+            result: {
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+              missing: err instanceof MissingSourcesError ? err.missing : undefined,
+            },
+          });
+        }
+        break;
+      }
       case 'export': {
         const r = core.exportImage(req.doc, req.crop);
         const png = new Uint8Array(r.png.length);
@@ -111,6 +157,18 @@ self.onmessage = (ev: MessageEvent<WorkerRequest>) => {
         epoch: req.epoch,
         revision: req.revision,
         result: { ok: false, error: message, missing: err instanceof MissingSourcesError ? err.missing : undefined },
+      });
+    } else if (req.type === 'region-solve') {
+      post({
+        type: 'region-solve',
+        reqId: req.reqId,
+        epoch: req.epoch,
+        revision: req.revision,
+        result: {
+          ok: false,
+          error: message,
+          missing: err instanceof MissingSourcesError ? err.missing : undefined,
+        },
       });
     }
   }

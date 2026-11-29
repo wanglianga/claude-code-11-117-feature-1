@@ -4,6 +4,7 @@
  */
 import type { CropState, DocState, Layer, Rect } from '../model/types';
 import type { CheckResult } from '../engine/verify';
+import type { IsolationStroke, RegionSeed, RegionSolveStats } from '../model/region';
 import type { ComposeOk, ExportOk, SourcePayload, WorkerPort, WorkerRequest, WorkerResponse } from './protocol';
 import { ComposeError } from './protocol';
 
@@ -17,6 +18,14 @@ export interface ComposeOutcome {
 
 export type CheckOutcome = CheckResult;
 
+export interface RegionSolveOutcome {
+  draftId: string;
+  labels: Int32Array;
+  distances: Int32Array;
+  stats: RegionSolveStats;
+  structureSig: string;
+}
+
 export interface ExportOutcome {
   png: Uint8Array;
   width: number;
@@ -27,7 +36,7 @@ export interface ExportOutcome {
 }
 
 interface Pending {
-  kind: 'loaded' | 'compose' | 'check' | 'export';
+  kind: 'loaded' | 'compose' | 'check' | 'export' | 'region';
   epoch: number;
   revision: number;
   resolve: (v: unknown) => void;
@@ -113,6 +122,24 @@ export class CompositorClient {
         check: ok.check,
         durationMs: ok.durationMs,
       } satisfies ExportOutcome);
+    } else if (msg.type === 'region-solve') {
+      if (p.epoch !== msg.epoch || p.revision !== msg.revision || this.stale(msg)) {
+        p.reject(new StaleResult());
+        return;
+      }
+      if (!msg.result.ok) {
+        const r = msg.result;
+        p.reject(new ComposeError(r.error, r.missing ?? []));
+        return;
+      }
+      const ok = msg.result;
+      p.resolve({
+        draftId: ok.draftId,
+        labels: new Int32Array(ok.labels),
+        distances: new Int32Array(ok.distances),
+        stats: ok.stats,
+        structureSig: ok.structureSig,
+      } satisfies RegionSolveOutcome);
     } else if (msg.type === 'loaded') {
       p.resolve(msg.srcIds);
     }
@@ -209,6 +236,48 @@ export class CompositorClient {
       { type: 'export', reqId, epoch, revision, doc, crop, fileName },
       [],
       'export',
+      epoch,
+      revision,
+    );
+  }
+
+  /**
+   * 区域稿分区求解。与合成同样带 (epoch, revision) 守卫：
+   * 修订隔离线/移动种子后旧计算晚到会被 StaleResult 拒绝，不会覆盖当前标签。
+   */
+  async solveRegion(
+    epoch: number,
+    revision: number,
+    params: {
+      draftId: string;
+      srcId: string;
+      width: number;
+      height: number;
+      seeds: RegionSeed[];
+      strokes: IsolationStroke[];
+      mode: 'multi' | 'fields';
+      structureSig: string;
+    },
+  ): Promise<RegionSolveOutcome> {
+    await this.ensureLoaded([{ srcId: params.srcId } as Layer]);
+    const reqId = this.nextId();
+    return this.send<RegionSolveOutcome>(
+      {
+        type: 'region-solve',
+        reqId,
+        epoch,
+        revision,
+        draftId: params.draftId,
+        srcId: params.srcId,
+        width: params.width,
+        height: params.height,
+        seeds: params.seeds,
+        strokes: params.strokes,
+        mode: params.mode,
+        structureSig: params.structureSig,
+      },
+      [],
+      'region',
       epoch,
       revision,
     );

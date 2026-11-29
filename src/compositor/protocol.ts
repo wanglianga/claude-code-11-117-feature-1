@@ -1,4 +1,5 @@
 import type { CheckResult } from '../engine/verify';
+import type { IsolationStroke, RegionSeed, RegionSolveStats } from '../model/region';
 import type { CropState, DocState, Layer, Rect } from '../model/types';
 
 export interface SourcePayload {
@@ -39,6 +40,20 @@ export type WorkerRequest =
       doc: DocState;
       crop: CropState;
       fileName: string;
+    }
+  | {
+      type: 'region-solve';
+      reqId: number;
+      epoch: number;
+      revision: number;
+      draftId: string;
+      srcId: string;
+      width: number;
+      height: number;
+      seeds: RegionSeed[];
+      strokes: IsolationStroke[];
+      mode: 'multi' | 'fields';
+      structureSig: string;
     };
 
 export interface ComposeOk {
@@ -97,6 +112,22 @@ export type WorkerResponse =
       epoch: number;
       revision: number;
       result: ExportOk | { ok: false; error: string; missing?: string[] };
+    }
+  | {
+      type: 'region-solve';
+      reqId: number;
+      epoch: number;
+      revision: number;
+      result:
+        | {
+            ok: true;
+            draftId: string;
+            labels: ArrayBuffer;
+            distances: ArrayBuffer;
+            stats: RegionSolveStats;
+            structureSig: string;
+          }
+        | { ok: false; error: string; missing?: string[] };
     };
 
 /** 主线程可见的失败形态；缺素材单独标出以便自动补发 */

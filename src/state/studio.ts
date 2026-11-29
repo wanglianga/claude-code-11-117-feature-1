@@ -5,6 +5,7 @@
 import type { CropState, DocState, Layer, Rect } from '../model/types';
 import { clampRect, isRectEmpty } from '../engine/geometry';
 import { rotatedBox } from '../engine/composite';
+import { onLayerRemoved } from './region';
 
 export interface SnapshotDoc {
   doc: DocState;
@@ -25,6 +26,13 @@ export function cloneDoc(doc: DocState): DocState {
     layers: doc.layers.map((l) => ({ ...l })),
     selectedId: doc.selectedId,
     crop: { ...doc.crop },
+    regionDrafts: doc.regionDrafts.map((d) => ({
+      ...d,
+      seeds: d.seeds.map((s) => ({ ...s, color: { ...s.color } })),
+      strokes: d.strokes.map((s) => ({ ...s, points: s.points.map((p) => ({ ...p })) })),
+      confirm: d.confirm ? { ...d.confirm } : null,
+    })),
+    activeRegionId: doc.activeRegionId,
   };
 }
 
@@ -93,6 +101,8 @@ export function fullCanvasDoc(width: number, height: number, layers: Layer[] = [
     layers,
     selectedId: layers.length ? layers[layers.length - 1].id : null,
     crop: { x: 0, y: 0, w: width, h: height, confirmed: false },
+    regionDrafts: [],
+    activeRegionId: null,
   };
 }
 
@@ -171,7 +181,9 @@ export function removeLayer(doc: DocState, id: string): DocState {
   const layers = doc.layers.filter((l) => l.id !== id);
   if (layers.length === doc.layers.length) return doc;
   const selectedId = doc.selectedId === id ? layers[layers.length - 1]?.id ?? null : doc.selectedId;
-  return { ...doc, layers, selectedId };
+  const next: DocState = { ...doc, layers, selectedId };
+  // 连带清理以该层为分析图的区域稿及其结果层
+  return onLayerRemoved(next, id);
 }
 
 export type RotateDir = 1 | -1;

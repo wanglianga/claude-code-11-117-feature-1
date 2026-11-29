@@ -1,6 +1,9 @@
 node_modules
 dist
 .vite
+# 本地 Playwright 浏览器系统库与 npm 缓存（仅测试环境用，不交付）
+.pwlibs/
+.npm-cache/
 *.local
 .DS_Store
 test-results

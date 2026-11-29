@@ -156,7 +156,7 @@ describe('CompositorClient：导出冻结不受后续编辑影响', () => {
     const p = client.exportImage(
       1,
       7,
-      { canvasW: 1, canvasH: 1, layers: [layer], selectedId: null, crop: { x: 0, y: 0, w: 1, h: 1, confirmed: false } },
+      { canvasW: 1, canvasH: 1, layers: [layer], selectedId: null, crop: { x: 0, y: 0, w: 1, h: 1, confirmed: false }, regionDrafts: [], activeRegionId: null },
       { x: 0, y: 0, w: 1, h: 1, confirmed: false },
       'x.png',
     );

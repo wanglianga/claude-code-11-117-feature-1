@@ -848,3 +848,130 @@ details .mono {
     grid-template-columns: 1fr;
   }
 }
+
+/* ------------------------------ 多种子区域稿 ------------------------------ */
+.seg-divider {
+  width: 1px;
+  align-self: stretch;
+  margin: 4px 4px;
+  background: var(--line-2);
+}
+.region-hint {
+  padding: 4px 12px;
+  font-size: 12px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-2);
+}
+.region-hint .warn {
+  color: var(--warn);
+}
+.region-overlay {
+  z-index: 1;
+}
+.stage-overlay {
+  z-index: 2;
+}
+.region-panel .field {
+  margin-bottom: 10px;
+}
+.region-create select,
+.region-panel select {
+  width: 100%;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--line-2);
+  border-radius: 6px;
+  padding: 5px 7px;
+}
+.region-draft-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.region-draft-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--panel-2);
+}
+.region-draft-row.on {
+  border-color: var(--accent);
+}
+.region-draft-row button.link {
+  flex: 1;
+  text-align: left;
+  padding: 0;
+}
+.region-stats {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  margin: 6px 0;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  color: var(--muted);
+}
+.region-stats .warn {
+  color: var(--warn);
+}
+.region-seed-table,
+.region-stroke-list {
+  width: 100%;
+  border-collapse: collapse;
+}
+.region-seed-table th,
+.region-seed-table td {
+  padding: 3px 4px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  text-align: left;
+}
+.region-seed-table input[type='color'] {
+  width: 34px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+.region-alpha-input {
+  width: 52px;
+  background: var(--panel-2);
+  color: var(--text);
+  border: 1px solid var(--line-2);
+  border-radius: 4px;
+  padding: 2px 4px;
+}
+.region-stroke-list {
+  list-style: none;
+  margin: 4px 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.region-stroke-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 6px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.region-confirm-state .ok {
+  color: var(--ok);
+}
+.region-confirm-state .warn {
+  color: var(--warn);
+}
+.region-confirm-state {
+  margin-top: 6px;
+  font-size: 12px;
+}

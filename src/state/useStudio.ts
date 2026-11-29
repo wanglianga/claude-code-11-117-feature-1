@@ -15,11 +15,46 @@ import type {
   ProjectMeta,
   SourceMeta,
 } from '../model/types';
-import { CompositorClient, StaleResult, type CheckOutcome, type ExportOutcome } from '../compositor/client';
+import type {
+  RegionDraft,
+  RegionPoint,
+  RegionSeed,
+  RegionSolution,
+  RegionSolveStats,
+} from '../model/region';
+import { CompositorClient, StaleResult, type CheckOutcome, type ExportOutcome, type RegionSolveOutcome } from '../compositor/client';
 import { ComposeError, type SourcePayload } from '../compositor/protocol';
 import type { LayerPixels } from '../engine/composite';
 import { breakdownPixel, type PixelBreakdown } from '../engine/sample';
 import { encodePng } from '../engine/png';
+import {
+  blockedPixelsOf,
+  computeSourceSig,
+  computeStrokeSig,
+  placeLocalOnCanvas,
+  renderRegionLayer,
+  solveBothAndCheck,
+} from '../engine/region';
+import { bytesToBlob, decodePngInBrowser, downloadBlob, hashBytes } from '../platform/browser';
+import {
+  addSeed as addSeedState,
+  addStroke as addStrokeState,
+  attachConfirmResult as attachConfirmResultDoc,
+  createRegionDraft as createDraftState,
+  deleteRegionDraft as deleteDraftState,
+  deleteSeed as deleteSeedState,
+  deleteStroke as deleteStrokeState,
+  clearStrokes as clearStrokesState,
+  draftColorSig,
+  draftStructureSig,
+  getDraft,
+  moveSeed as moveSeedState,
+  setActiveRegion as setActiveRegionState,
+  setDraftVisible as setDraftVisibleState,
+  setIntensity as setIntensityState,
+  setSeedColor as setSeedColorState,
+} from './region';
+import { RegionFieldStore, type FieldStoreStats } from './regionController';
 import {
   applyCrop as applyCropState,
   cloneDoc,
@@ -125,6 +160,33 @@ export interface UseStudio {
   /** 测试/调试：强制整布重画 */
   forceFull(): void;
   lastExport: ExportReport | null;
+  /* ------------------------------ 多种子区域稿 ------------------------------ */
+  regionMode: 'multi' | 'fields';
+  setRegionMode(mode: 'multi' | 'fields'): void;
+  regionBusy: boolean;
+  regionDropped: number;
+  activeRegion: RegionDraft | null;
+  regionSolution(draftId: string): RegionSolution | null;
+  regionStats(draftId: string): RegionSolveStats | FieldStoreStats | null;
+  regionBlocked(draftId: string): Set<number>;
+  regionLabelAt(draftId: string, x: number, y: number): number;
+  regionDistanceAt(draftId: string, x: number, y: number): number;
+  /** 实时预览叠加（画布尺寸字节，跟随源层当前变换，不写入图层） */
+  regionOverlay(draftId: string): Uint8ClampedArray | null;
+  createRegionDraft(sourceLayerId: string): void;
+  removeRegionDraft(draftId: string): void;
+  selectRegionDraft(draftId: string | null): void;
+  regionAddSeed(x: number, y: number, transparent: boolean): void;
+  regionMoveSeed(seedId: number, x: number, y: number): void;
+  regionDeleteSeed(seedId: number): void;
+  regionSetSeedColor(seedId: number, patch: Partial<Pick<RegionSeed, 'color' | 'transparent'>>): void;
+  regionAddStroke(points: RegionPoint[]): void;
+  regionDeleteStroke(strokeId: string): void;
+  regionClearStrokes(): void;
+  regionSetIntensity(intensity: number): void;
+  regionSetVisible(visible: boolean): void;
+  regionConfirm(): void;
+  regionCrossCheck(): { ok: boolean; detail: string };
 }
 
 function uid(prefix: string): string {
@@ -214,6 +276,21 @@ export function useStudio(): UseStudio {
   const [forceFullTick, setForceFullTick] = useState(0);
   const forceFullRef = useRef(false);
   const [probe, setProbe] = useState<{ x: number; y: number } | null>(null);
+
+  /* -------------------------------- 区域稿状态 -------------------------------- */
+  const [regionMode, setRegionModeState] = useState<'multi' | 'fields'>('multi');
+  const regionModeRef = useRef<'multi' | 'fields'>('multi');
+  const [regionBusy, setRegionBusy] = useState(false);
+  const [regionDropped, setRegionDropped] = useState(0);
+  const regionDroppedRef = useRef(0);
+  const [regionTick, setRegionTick] = useState(0);
+  /** 每个稿最近一次求解结果（按结构签名校验，过期不读） */
+  const solutionsRef = useRef(new Map<string, RegionSolution>());
+  const statsRef = useRef(new Map<string, RegionSolveStats | FieldStoreStats>());
+  const fieldStoreRef = useRef(new RegionFieldStore());
+  /** 最近一次已求解的 (模式, 签名)，避免选择变化等无关更新重复请求 Worker */
+  const lastSolvedRef = useRef(new Map<string, string>());
+  const regionSeqRef = useRef(0);
 
   const say = useCallback((tone: StudioStatus['tone'], text: string) => {
     setStatus({ tone, text });
@@ -691,7 +768,6 @@ export function useStudio(): UseStudio {
           continue;
         }
         try {
-          const { decodePngInBrowser } = await import('../platform/browser');
           const decoded = await decodePngInBrowser(file);
           const bytes = new Uint8Array(decoded.png);
           const dataBuf = decoded.data.buffer.slice(0) as ArrayBuffer;
@@ -921,7 +997,6 @@ export function useStudio(): UseStudio {
         savedAt: Date.now(),
         base64: b64,
       });
-      const { downloadBlob, bytesToBlob } = await import('../platform/browser');
       downloadBlob(bytesToBlob(out.png), fileName);
       const c = out.check;
       if (c.byteIdentical && c.referenceMismatches === 0) {
@@ -991,6 +1066,475 @@ export function useStudio(): UseStudio {
     setForceFullTick((t) => t + 1);
   }, []);
 
+  /* ============================ 多种子区域稿编排 ============================ */
+
+  const setRegionMode = useCallback((mode: 'multi' | 'fields') => {
+    regionModeRef.current = mode;
+    setRegionModeState(mode);
+    // 切换算法：清空已求解标记，按同一稿重跑，验证两路结果一致
+    lastSolvedRef.current.clear();
+    setRegionTick((t) => t + 1);
+  }, []);
+
+  const sourceVersionOf = useCallback((srcId: string): string => {
+    const src = sourcesRef.current.get(srcId);
+    if (!src) return `missing:${srcId}`;
+    return `${srcId}:${src.width}x${src.height}:${hashBytes(new Uint8ClampedArray(src.data))}`;
+  }, []);
+
+  const regionSolution = useCallback((draftId: string): RegionSolution | null => {
+    const sol = solutionsRef.current.get(draftId) ?? null;
+    const draft = getDraft(docRef.current, draftId);
+    if (!sol || !draft) return sol;
+    // 只接受与当前结构签名一致的解，旧计算晚到/结构已变时一律视为无解
+    return sol.structureSig === draftStructureSig(draft) ? sol : null;
+  }, []);
+
+  const regionStats = useCallback(
+    (draftId: string): RegionSolveStats | FieldStoreStats | null => {
+      const draft = getDraft(docRef.current, draftId);
+      const sol = solutionsRef.current.get(draftId);
+      if (!draft || !sol || sol.structureSig !== draftStructureSig(draft)) {
+        return statsRef.current.get(draftId) ?? null;
+      }
+      return statsRef.current.get(draftId) ?? null;
+    },
+    [],
+  );
+
+  const regionBlocked = useCallback((draftId: string): Set<number> => {
+    const draft = getDraft(docRef.current, draftId);
+    return draft ? blockedPixelsOf(draft) : new Set<number>();
+  }, []);
+
+  const regionLabelAt = useCallback(
+    (draftId: string, x: number, y: number): number => {
+      const sol = regionSolution(draftId);
+      const draft = getDraft(docRef.current, draftId);
+      if (!sol || !draft || x < 0 || y < 0 || x >= draft.width || y >= draft.height) return -1;
+      return sol.labels[y * draft.width + x];
+    },
+    [regionSolution],
+  );
+
+  const regionDistanceAt = useCallback(
+    (draftId: string, x: number, y: number): number => {
+      const sol = regionSolution(draftId);
+      const draft = getDraft(docRef.current, draftId);
+      if (!sol || !draft || x < 0 || y < 0 || x >= draft.width || y >= draft.height) return -1;
+      return sol.distances[y * draft.width + x];
+    },
+    [regionSolution],
+  );
+
+  /** 实时预览：标签→局部 RGBA→按源层“当前”变换摆到画布；不写入任何图层。 */
+  const regionOverlay = useCallback(
+    (draftId: string): Uint8ClampedArray | null => {
+      const d = docRef.current;
+      const draft = getDraft(d, draftId);
+      const sol = regionSolution(draftId);
+      if (!draft || !sol || !draft.visible) return null;
+      const source = d.layers.find((l) => l.id === draft.sourceLayerId);
+      if (!source) return null;
+      const local = renderRegionLayer(sol.labels, draft.seeds, draft.intensity, draft.width, draft.height);
+      return placeLocalOnCanvas(
+        local,
+        draft.width,
+        draft.height,
+        source.rotation,
+        source.x,
+        source.y,
+        d.canvasW,
+        d.canvasH,
+      );
+    },
+    [regionSolution],
+  );
+
+  /** 区域稿分析图素材：稿存的是图层 id，需经层表取 srcId 再查素材表。 */
+  const draftSourcePayload = useCallback((draft: RegionDraft) => {
+    const layer = docRef.current.layers.find((l) => l.id === draft.sourceLayerId);
+    if (!layer) return null;
+    const payload = sourcesRef.current.get(layer.srcId);
+    return payload ? { layer, payload } : null;
+  }, []);
+
+  /**
+   * 求解调度：multi 走 Worker（带 epoch/revision 守卫，旧计算晚到丢弃）；
+   * fields 走主线程增量距离场（删种子零重算、移动只重算该场）。
+   * 两条路对同一稿必须得到同一标签与距离，regionCrossCheck 会核对。
+   */
+  const scheduleRegionSolve = useCallback(() => {
+    const d = docRef.current;
+    const draft = getDraft(d, d.activeRegionId);
+    if (!draft) return;
+    const sig = draftStructureSig(draft);
+    const cacheKey = `${regionModeRef.current}:${sig}`;
+    if (lastSolvedRef.current.get(draft.id) === cacheKey && solutionsRef.current.has(draft.id)) {
+      return; // 当前模式与结构已求解，颜色/强度变化不重求
+    }
+    const resolved = draftSourcePayload(draft);
+    if (!resolved) {
+      say('error', '区域稿分析图素材缺失，无法分区');
+      return;
+    }
+    const { layer: sourceLayer, payload: srcPayload } = resolved;
+    const grid = { data: new Uint8ClampedArray(srcPayload.data), width: draft.width, height: draft.height };
+    const blocked = blockedPixelsOf(draft);
+    regionSeqRef.current += 1;
+    const mySeq = regionSeqRef.current;
+
+    if (regionModeRef.current === 'fields') {
+      setRegionBusy(true);
+      // 让 busy 状态先渲染，再同步计算（小图足够快，且保持纯函数可单测）
+      setTimeout(() => {
+        if (mySeq !== regionSeqRef.current) return; // 已有更新的调度
+        const { solution, stats } = fieldStoreRef.current.sync(draft, grid, blocked, {
+          sourceVersion: computeSourceSig(draft.sourceVersion),
+          strokeSig: computeStrokeSig(draft.strokes),
+          structureSig: sig,
+        });
+        if (mySeq !== regionSeqRef.current) return;
+        if (solution.structureSig === draftStructureSig(docRef.current.regionDrafts.find((x) => x.id === draft.id) ?? draft)) {
+          solutionsRef.current.set(draft.id, solution);
+          statsRef.current.set(draft.id, stats);
+          lastSolvedRef.current.set(draft.id, `fields:${sig}`);
+          setRegionBusy(false);
+          setRegionTick((t) => t + 1);
+        }
+      }, 0);
+      return;
+    }
+
+    // multi：Worker 多源 Dijkstra
+    const myEpoch = epochRef.current;
+    const myRev = revisionRef.current;
+    setRegionBusy(true);
+    const client = ensureWorker();
+    client
+      .solveRegion(myEpoch, myRev, {
+        draftId: draft.id,
+        srcId: sourceLayer.srcId,
+        width: draft.width,
+        height: draft.height,
+        seeds: draft.seeds.map((s) => ({ ...s, color: { ...s.color } })),
+        strokes: draft.strokes.map((s) => ({ id: s.id, points: s.points.map((p) => ({ ...p })) })),
+        mode: 'multi',
+        structureSig: sig,
+      })
+      .then((out: RegionSolveOutcome) => {
+        if (mySeq !== regionSeqRef.current) return;
+        const cur = getDraft(docRef.current, draft.id);
+        if (!cur || draftStructureSig(cur) !== out.structureSig) return; // 结构已变，丢弃
+        solutionsRef.current.set(draft.id, {
+          draftId: out.draftId,
+          labels: out.labels,
+          distances: out.distances,
+          stats: out.stats,
+          structureSig: out.structureSig,
+        });
+        statsRef.current.set(draft.id, out.stats);
+        lastSolvedRef.current.set(draft.id, `multi:${sig}`);
+        setRegionBusy(false);
+        setRegionTick((t) => t + 1);
+      })
+      .catch((err: unknown) => {
+        if (mySeq !== regionSeqRef.current) return;
+        setRegionBusy(false);
+        if (err instanceof StaleResult) {
+          regionDroppedRef.current += 1;
+          setRegionDropped(regionDroppedRef.current);
+          return; // 旧计算晚到，按守卫丢弃
+        }
+        if (err instanceof ComposeError && err.missing.length) {
+          say('error', `区域稿缺少素材：${err.missing.join('、')}`);
+          return;
+        }
+        say('error', `区域分区失败：${err instanceof Error ? err.message : String(err)}`);
+      });
+  }, [draftSourcePayload, ensureWorker, say]);
+
+  // 文档变化后（结构签名相关）自动重求当前激活稿
+  useEffect(() => {
+    if (!ready) return;
+    scheduleRegionSolve();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [doc, ready, regionMode]);
+
+  const activeRegion = useMemo(
+    () => getDraft(doc, doc.activeRegionId),
+    [doc, regionTick],
+  );
+
+  const createRegionDraft = useCallback(
+    (sourceLayerId: string) => {
+      const d = docRef.current;
+      const source = d.layers.find((l) => l.id === sourceLayerId);
+      if (!source) {
+        say('warn', '请先选择一个图层作为分析图');
+        return;
+      }
+      const version = sourceVersionOf(source.srcId);
+      const res = createDraftState(d, source, version);
+      pushDoc(res.doc, '新建区域稿（选择分析图）');
+      fieldStoreRef.current.invalidate(res.draft.id);
+      say('info', `已基于「${source.name}」新建区域稿，可放置种子与隔离笔迹`);
+    },
+    [pushDoc, say, sourceVersionOf],
+  );
+
+  const removeRegionDraft = useCallback(
+    (draftId: string) => {
+      const d = docRef.current;
+      const draft = getDraft(d, draftId);
+      if (!draft) return;
+      pushDoc(deleteDraftState(d, draftId), `删除区域稿「${draft.name}」`);
+      solutionsRef.current.delete(draftId);
+      statsRef.current.delete(draftId);
+      lastSolvedRef.current.delete(draftId);
+      fieldStoreRef.current.invalidate(draftId);
+    },
+    [pushDoc],
+  );
+
+  const selectRegionDraft = useCallback(
+    (draftId: string | null) => {
+      const next = setActiveRegionState(docRef.current, draftId);
+      if (next === docRef.current) return;
+      docRef.current = next;
+      setDoc(next);
+      setRegionTick((t) => t + 1);
+    },
+    [],
+  );
+
+  const regionAddSeed = useCallback(
+    (x: number, y: number, transparent: boolean) => {
+      const d = docRef.current;
+      const draft = getDraft(d, d.activeRegionId);
+      if (!draft) return;
+      const res = addSeedState(d, draft.id, x, y, transparent);
+      if (!res) {
+        say('warn', '该像素格不可放种子（越界、已有种子或为隔离像素）');
+        return;
+      }
+      pushDoc(res.doc, transparent ? '放置保留透明种子' : '放置填色种子');
+    },
+    [pushDoc, say],
+  );
+
+  const regionMoveSeed = useCallback(
+    (seedId: number, x: number, y: number) => {
+      const d = docRef.current;
+      const draft = getDraft(d, d.activeRegionId);
+      if (!draft) return;
+      const next = moveSeedState(d, draft.id, seedId, x, y);
+      if (!next) {
+        say('warn', '种子无法移动到该像素格');
+        return;
+      }
+      pushDoc(next, `移动种子 #${seedId}`);
+    },
+    [pushDoc, say],
+  );
+
+  const regionDeleteSeed = useCallback(
+    (seedId: number) => {
+      const d = docRef.current;
+      const draft = getDraft(d, d.activeRegionId);
+      if (!draft) return;
+      pushDoc(deleteSeedState(d, draft.id, seedId), `删除种子 #${seedId}`);
+    },
+    [pushDoc],
+  );
+
+  const regionSetSeedColor = useCallback(
+    (seedId: number, patch: Partial<Pick<RegionSeed, 'color' | 'transparent'>>) => {
+      const d = docRef.current;
+      const draft = getDraft(d, d.activeRegionId);
+      if (!draft) return;
+      // 只改填色：不重求标签，因此不经过 pushDoc 的结构变更路径，但仍保留撤销历史
+      pushDoc(setSeedColorState(d, draft.id, seedId, patch), patch.transparent !== undefined ? '切换种子透明属性' : '修改区域颜色');
+    },
+    [pushDoc],
+  );
+
+  const regionAddStroke = useCallback(
+    (points: RegionPoint[]) => {
+      const d = docRef.current;
+      const draft = getDraft(d, d.activeRegionId);
+      if (!draft || points.length === 0) return;
+      const res = addStrokeState(d, draft.id, points);
+      if (!res) return;
+      if (res.conflictSeed !== null) {
+        say('warn', `隔离笔迹会覆盖种子 #${res.conflictSeed}，已拒绝；请先移开或删除该种子`);
+        return;
+      }
+      pushDoc(res.doc, '补画隔离笔迹');
+    },
+    [pushDoc, say],
+  );
+
+  const regionDeleteStroke = useCallback(
+    (strokeId: string) => {
+      const d = docRef.current;
+      const draft = getDraft(d, d.activeRegionId);
+      if (!draft) return;
+      pushDoc(deleteStrokeState(d, draft.id, strokeId), '删除隔离笔迹（重新求区域）');
+    },
+    [pushDoc],
+  );
+
+  const regionClearStrokes = useCallback(() => {
+    const d = docRef.current;
+    const draft = getDraft(d, d.activeRegionId);
+    if (!draft || draft.strokes.length === 0) return;
+    pushDoc(clearStrokesState(d, draft.id), '清空隔离笔迹');
+  }, [pushDoc]);
+
+  const regionSetIntensity = useCallback(
+    (intensity: number) => {
+      const d = docRef.current;
+      const draft = getDraft(d, d.activeRegionId);
+      if (!draft) return;
+      const next = setIntensityState(d, draft.id, intensity);
+      if (next === d) return;
+      // 强度只改输出 alpha：即时刷新不压历史，由面板在松手时写历史
+      docRef.current = next;
+      setDoc(next);
+      setRegionTick((t) => t + 1);
+    },
+    [],
+  );
+
+  const regionSetVisible = useCallback(
+    (visible: boolean) => {
+      const d = docRef.current;
+      const draft = getDraft(d, d.activeRegionId);
+      if (!draft) return;
+      pushDoc(setDraftVisibleState(d, draft.id, visible), visible ? '显示区域稿' : '隐藏区域稿');
+    },
+    [pushDoc],
+  );
+
+  /**
+   * 确认：用当前标签/色表/强度渲染局部 RGBA，按“确认时源层的平移与直角旋转”
+   * 生成或替换该区域稿自己的结果层。重复确认只替换同一层，不会叠加变深。
+   */
+  const regionConfirm = useCallback(async () => {
+    const d = docRef.current;
+    const draft = getDraft(d, d.activeRegionId);
+    if (!draft) return;
+    const sol = regionSolution(draft.id);
+    if (!sol) {
+      say('warn', '分区尚未算出，稍候再确认');
+      return;
+    }
+    const source = d.layers.find((l) => l.id === draft.sourceLayerId);
+    if (!source) {
+      say('error', '分析图图层已不存在，无法确认');
+      return;
+    }
+    const local = renderRegionLayer(sol.labels, draft.seeds, draft.intensity, draft.width, draft.height);
+    const png = encodePng(local, draft.width, draft.height);
+    // 每次确认用唯一 srcId：保证 Worker 重新载入字节、层表差分把结果层标脏，
+    // 重复确认才能真正“替换”而非沿用旧合成。
+    const resultSrcId = `region-src-${draft.id}-${draft.resultSrcSeq + 1}`;
+    const dataBuf = new ArrayBuffer(local.length);
+    new Uint8ClampedArray(dataBuf).set(local);
+    const pngBuf = new ArrayBuffer(png.length);
+    new Uint8Array(pngBuf).set(png);
+    const stored = {
+      id: resultSrcId,
+      name: `${draft.name}-结果.png`,
+      w: draft.width,
+      h: draft.height,
+      createdAt: new Date().toISOString(),
+      data: dataBuf,
+      png: pngBuf,
+    };
+    await putSource(stored);
+    const client = ensureWorker();
+    await client.loadSources([
+      { srcId: resultSrcId, width: draft.width, height: draft.height, data: dataBuf.slice(0) },
+    ]);
+    sourcesRef.current.set(resultSrcId, {
+      srcId: resultSrcId,
+      width: draft.width,
+      height: draft.height,
+      data: dataBuf.slice(0),
+    });
+    metaRef.current.set(resultSrcId, {
+      id: resultSrcId,
+      name: stored.name,
+      w: draft.width,
+      h: draft.height,
+      createdAt: stored.createdAt,
+    });
+    // 注：旧版结果素材保留在本地（与“素材字节留存、撤销可恢复”的哲学一致），
+    // 撤销确认时历史快照里的结果层仍能取到它当时的素材。
+    refreshSourceMeta();
+
+    const layerId = draft.resultLayerId ?? uid('rlayer');
+    const resultLayer: Layer = {
+      id: layerId,
+      name: `${draft.name} · 结果层`,
+      srcId: resultSrcId,
+      srcName: stored.name,
+      imgW: draft.width,
+      imgH: draft.height,
+      // 采用确认时源层的平移与直角旋转；源层之后再改须重新确认
+      x: source.x,
+      y: source.y,
+      rotation: source.rotation,
+      opacity: 1,
+      visible: true,
+      regionDraftId: draft.id,
+    };
+    const snapshot = {
+      x: source.x,
+      y: source.y,
+      rotation: source.rotation,
+      intensity: draft.intensity,
+      structureSig: draftStructureSig(draft),
+      colorSig: draftColorSig(draft),
+    };
+    const next = attachConfirmResultDoc(docRef.current, draft.id, snapshot, resultLayer, resultSrcId);
+    pushDoc(next, draft.resultLayerId ? '重新确认区域稿（替换结果层）' : '确认区域稿（生成结果层）');
+    say('ok', '已生成/替换区域稿结果层，源层未改动');
+  }, [ensureWorker, pushDoc, refreshSourceMeta, regionSolution, say]);
+
+  /** 两路实现交叉核对：同稿分别用 multi 与 fields 全量求解，标签/距离必须完全一致。 */
+  const regionCrossCheck = useCallback((): { ok: boolean; detail: string } => {
+    const d = docRef.current;
+    const draft = getDraft(d, d.activeRegionId);
+    if (!draft) return { ok: false, detail: '没有激活的区域稿' };
+    const resolved = draftSourcePayload(draft);
+    if (!resolved) return { ok: false, detail: '分析图素材缺失' };
+    const { payload: src } = resolved;
+    // 直接用引擎双路求解（不依赖 Worker），保证对照独立于缓存
+    const blocked = blockedPixelsOf(draft);
+    try {
+      const { multi, fields } = solveBothAndCheck({
+        data: new Uint8ClampedArray(src.data),
+        width: draft.width,
+        height: draft.height,
+        seeds: draft.seeds,
+        blocked,
+        mode: 'multi',
+        draftId: draft.id,
+        structureSig: draftStructureSig(draft),
+      });
+      const okStorage = multi.stats.distanceStorage <= fields.stats.distanceStorage;
+      return {
+        ok: true,
+        detail: `标签/距离逐像素一致；multi 存量 ${multi.stats.distanceStorage}、松弛 ${multi.stats.relaxations}；fields 存量 ${fields.stats.distanceStorage}、松弛 ${fields.stats.relaxations}；存量关系 ${okStorage ? '成立' : '异常'}`,
+      };
+    } catch (err) {
+      return { ok: false, detail: err instanceof Error ? err.message : String(err) };
+    }
+  }, [draftSourcePayload]);
+
   const selected = useMemo(
     () => doc.layers.find((l) => l.id === doc.selectedId) ?? null,
     [doc],
@@ -1049,6 +1593,31 @@ export function useStudio(): UseStudio {
     dismissStatus: () => setStatus(null),
     forceFull,
     lastExport: exportReport,
+    regionMode,
+    setRegionMode,
+    regionBusy,
+    regionDropped,
+    activeRegion,
+    regionSolution,
+    regionStats,
+    regionBlocked,
+    regionLabelAt,
+    regionDistanceAt,
+    regionOverlay,
+    createRegionDraft,
+    removeRegionDraft,
+    selectRegionDraft,
+    regionAddSeed,
+    regionMoveSeed,
+    regionDeleteSeed,
+    regionSetSeedColor,
+    regionAddStroke,
+    regionDeleteStroke,
+    regionClearStrokes,
+    regionSetIntensity,
+    regionSetVisible,
+    regionConfirm,
+    regionCrossCheck,
   };
 }
 

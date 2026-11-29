@@ -2,6 +2,8 @@
  * 文档模型：坐标一律为整数画布像素。
  * layers 数组顺序即叠放顺序：索引 0 在最底层，末尾在最上层。
  */
+import type { RegionDraft } from './region';
+
 export type Rotation = 0 | 90 | 180 | 270;
 
 /** full：整布重画；incremental：只重算与变化相交的分块 */
@@ -25,6 +27,8 @@ export interface Layer {
   /** 0..1 */
   opacity: number;
   visible: boolean;
+  /** 区域稿结果层：记录所属区域稿 ID，普通层无此字段 */
+  regionDraftId?: string;
 }
 
 /** 裁切窗口（输出窗口）。confirmed=false 时仅是预览窗口，不改画布与素材。 */
@@ -42,6 +46,10 @@ export interface DocState {
   layers: Layer[];
   selectedId: string | null;
   crop: CropState;
+  /** 多种子区域稿；结果层以普通 Layer 形式存在于 layers 中并以 regionDraftId 关联 */
+  regionDrafts: RegionDraft[];
+  /** 当前激活的区域稿 ID（舞台工具作用对象）；null 表示未在编辑区域稿 */
+  activeRegionId: string | null;
 }
 
 export interface ProjectMeta {
